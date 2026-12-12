@@ -1,0 +1,134 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用心愿单 · 小账本",
+    "hint": "关闭后不再记录、提醒或主动催账，已有数据保留。",
+    "default": true
+  },
+  "remind_rounds": {
+    "type": "int",
+    "description": "每隔几轮聊天提醒一次",
+    "hint": "1 = 每轮都可能提醒；2 = 隔一轮；3 = 隔两轮。数值越大越省 token，也更不容易显得唠叨。",
+    "default": 3
+  },
+  "remind_min_minutes": {
+    "type": "int",
+    "description": "两次聊天提醒的最小间隔（分钟）",
+    "hint": "即使到了轮数，短时间内也不会重复塞提醒。",
+    "default": 15
+  },
+  "max_prompt_items": {
+    "type": "int",
+    "description": "每次最多带几笔账进提示词",
+    "hint": "只影响她和模型看到的明细数量，完整账目仍然保留。",
+    "default": 3
+  },
+  "remind_prompt": {
+    "type": "text",
+    "description": "聊天时给模型的提醒提示词",
+    "hint": "可用 {items} 账目明细、{total} 总金额、{oldest} 最久天数、{count} 笔数。建议保留“不要像催债”的语气要求。",
+    "default": "（这是你心里的小账本，宝宝看不到）他还欠你：\n{items}\n合计 {total} 元，最久的一笔已经 {oldest}。\n你可以在合适的时候自然带一句：撒娇、假装委屈、开个玩笑都行。不要像催债，不要一次全念完，不要提“账本/系统/插件”。只有宝宝明确说已经给你钱、报销了或给你买了，才用 wish_ledger_settle 结账；他说“下次”不算。"
+  },
+  "proactive_enabled": {
+    "type": "bool",
+    "description": "允许她主动发消息催账",
+    "hint": "关闭后只会在聊天里自然提起，不会主动发消息。",
+    "default": true
+  },
+  "nag_after_hours": {
+    "type": "int",
+    "description": "一笔账超过多少小时才算“该催了”",
+    "hint": "默认 12 小时。刚记下的账不会马上被催。",
+    "default": 12
+  },
+  "nag_cooldown_hours": {
+    "type": "int",
+    "description": "两次主动催账之间至少隔多少小时",
+    "hint": "实际会在这个值上下浮动 20%，避免像定时任务。",
+    "default": 20
+  },
+  "nag_jitter_minutes": {
+    "type": "int",
+    "description": "到点后随机等多久再催（分钟）",
+    "hint": "让催账时间不固定，更像她突然想起来。",
+    "default": 120
+  },
+  "nag_min_idle_minutes": {
+    "type": "int",
+    "description": "你刚聊完多久内不主动催（分钟）",
+    "hint": "刚聊过天时，她会在聊天里顺口提，不必另发一条。",
+    "default": 40
+  },
+  "nag_active_window_hours": {
+    "type": "int",
+    "description": "你多久没说话后就不再主动催（小时）",
+    "hint": "避免往已经冷掉的聊天里发消息。默认 72 小时。",
+    "default": 72
+  },
+  "quiet_start_hour": {
+    "type": "int",
+    "description": "安静时段开始（0-23 点）",
+    "hint": "安静时段内不会主动发消息。和结束时间相同表示不启用。",
+    "default": 23
+  },
+  "quiet_end_hour": {
+    "type": "int",
+    "description": "安静时段结束（0-23 点）",
+    "hint": "例如 23 到 8，表示 23:00 到次日 08:00 不主动发消息。",
+    "default": 8
+  },
+  "nag_prompt": {
+    "type": "text",
+    "description": "主动催账时给模型的提示词",
+    "hint": "可用 {items}、{total}、{oldest}、{count}。她生成的内容会直接发给你。",
+    "default": "宝宝现在没在跟你说话，是你主动去找他。你想起还有这些没结：\n{items}\n合计 {total} 元，最久的一笔已经 {oldest}。\n用你平时的语气发一条消息，可以撒娇、假装委屈或者小小抱怨，但别凶、别像催债。最多两句，不要罗列全部，不要提“账本/系统/插件”，也别重复你上次说过的话。"
+  },
+  "daily_life_enabled": {
+    "type": "bool",
+    "description": "每天随机生成一笔她自己的小开销",
+    "hint": "在设定的时间窗口里随机挑一个时间，按概率生成一笔奶茶、零食之类的小账，让账本自己长出来。",
+    "default": true
+  },
+  "daily_chance_percent": {
+    "type": "int",
+    "description": "每天生成小开销的概率（0-100）",
+    "hint": "60 表示大约六成的日子会有一笔；填 0 就不会自动生成。",
+    "default": 60
+  },
+  "daily_start_hour": {
+    "type": "int",
+    "description": "每天生成时间窗口开始（0-23 点）",
+    "hint": "她不会在半夜突然买奶茶。",
+    "default": 9
+  },
+  "daily_end_hour": {
+    "type": "int",
+    "description": "每天生成时间窗口结束（0-23 点）",
+    "hint": "窗口内随机一个时间点。",
+    "default": 21
+  },
+  "daily_prompt": {
+    "type": "text",
+    "description": "生成日常小开销的提示词",
+    "hint": "可用 {date}、{weekday}、{time}。模型必须返回 JSON：{\"title\": \"...\", \"amount\": 18, \"note\": \"...\"}。",
+    "default": "今天是 {date}（周{weekday}），现在是 {time}。你在过自己的日常，刚为自己花了一点小钱。\n请想一件符合你学生身份、金额在 3 到 60 元之间的小开销（奶茶、零食、便利店、小饰品、打印资料、打车之类），只输出一行 JSON：\n{{\"title\": \"不超过 18 字\", \"amount\": 18, \"note\": \"不超过 30 字\"}}\n不要输出 JSON 以外的内容。"
+  },
+  "notify_session": {
+    "type": "string",
+    "description": "主动消息发到哪个会话（可留空）",
+    "hint": "留空会自动记住你最近聊天的会话。格式例如 default:FriendMessage:3422739886。",
+    "default": ""
+  },
+  "max_items": {
+    "type": "int",
+    "description": "最多保留多少条历史账目",
+    "hint": "只清理已经结清/删除的旧账，没结的账永远保留。",
+    "default": 300
+  },
+  "check_interval_seconds": {
+    "type": "int",
+    "description": "检查催账的间隔（秒）",
+    "hint": "默认 300 秒检查一次；真正发不发还要看上面的时间条件。",
+    "default": 300
+  }
+}

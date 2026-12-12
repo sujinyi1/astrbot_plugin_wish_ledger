@@ -23,10 +23,24 @@ from . import ledger
 
 PLUGIN_NAME = "astrbot_plugin_wish_ledger"
 
-DEFAULT_REMIND_PROMPT = """（这是你心里的小账本，宝宝看不到）他还欠你：
+INJECT_EXTRA = "wish_ledger_round"
+HINT_EXTRA = "wish_ledger_hint"
+UNSET = object()
+
+# 只有你这句话像是在说“已经报销/给钱/买好了”时，才额外加这一行，平时不占 token。
+REIMBURSE_RE = re.compile(
+    r"报销|报账|还你钱|还给你|给你钱|转给?你|转账|打给你|买给你|买好了|付了|付过|买单|结清|清账"
+)
+
+REIMBURSE_HINT = (
+    "（宝宝这句像是在说已经报销/给钱了。确实已经给了就把对应的账结掉，"
+    "说“都/一起”就结全部；只是说下次、回头，就先不结。）"
+)
+
+DEFAULT_REMIND_PROMPT = """（你心里的小账本，宝宝看不到）他还欠你：
 {items}
-合计 {total} 元，最久的一笔已经 {oldest}。
-你可以在合适的时候自然带一句：撒娇、假装委屈、开个玩笑都行。不要像催债，不要一次全念完，不要提“账本/系统/插件”。只有宝宝明确说已经给你钱、报销了或给你买了，才用 wish_ledger_settle 结账；他说“下次”不算。"""
+合计 {total} 元，最久的一笔 {oldest}。
+合适的时候自然带一句，别像催债、别一次念完、别提“账本/系统/插件”。宝宝说已经给钱/报销/买好了，就调用 wish_ledger_settle；说“下次”不算。"""
 
 DEFAULT_NAG_PROMPT = """宝宝现在没在跟你说话，是你主动去找他。你想起还有这些没结：
 {items}
@@ -46,7 +60,7 @@ DEFAULTS = {
     "enabled": True,
     "remind_rounds": 3,
     "remind_min_minutes": 15,
-    "max_prompt_items": 3,
+    "max_prompt_items": 2,
     "remind_prompt": DEFAULT_REMIND_PROMPT,
     "proactive_enabled": True,
     "nag_after_hours": 12,
@@ -61,6 +75,7 @@ DEFAULTS = {
     "daily_chance_percent": 60,
     "daily_start_hour": 9,
     "daily_end_hour": 21,
+    "daily_local": True,
     "daily_prompt": DEFAULT_DAILY_PROMPT,
     "notify_session": "",
     "max_items": 300,
@@ -335,7 +350,11 @@ class WishLedger(Star):
         if random.random() * 100 >= chance:
             return
 
-        item = await self._invent_daily()
+        item = None
+        if bool(self.config.get("daily_local", True)):
+            item = ledger.invent_daily_local()
+        else:
+            item = await self._invent_daily()
         if not item:
             return
         async with self.lock:
@@ -467,32 +486,56 @@ class WishLedger(Star):
     # ------------------------------------------------------------------
     # 聊天时自然提醒
     # ------------------------------------------------------------------
-    @filter.on_llm_request()
+    @filter.on_llm_request(priority=-900000)
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
         await self._touch(event)
         if not bool(self.config.get("enabled", True)):
             return
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         now = time.time()
-        async with self.lock:
-            if not ledger.pending(self.data):
-                self.rounds.pop(umo, None)
-                return
-            state = self.rounds.setdefault(umo, {"n": 0, "last": 0.0})
-            state["n"] = int(state.get("n") or 0) + 1
-            interval = max(1, _int(self.config.get("remind_rounds"), 3))
-            gap = max(0, _int(self.config.get("remind_min_minutes"), 15)) * 60
-            if state["n"] < interval or now - _float(state.get("last"), 0.0) < gap:
-                return
-            template = str(self.config.get("remind_prompt") or DEFAULT_REMIND_PROMPT)
-            limit = _int(self.config.get("max_prompt_items"), 3)
-            block = ledger.prompt_block(self.data, now, template, limit)
+        raw = str(getattr(event, "message_str", "") or "")
+        hint = bool(REIMBURSE_RE.search(raw)) and not raw.lstrip().startswith("/")
+        parts = []
 
-        if not block:
-            return
-        state["n"] = 0
-        state["last"] = now
-        req.system_prompt = (req.system_prompt or "") + "\n\n" + block
+        async with self.lock:
+            rows = ledger.pending_sorted(self.data)
+            if not rows:
+                self.rounds.pop(umo, None)
+                inject = False
+            else:
+                follow_up = bool(getattr(req, "tool_calls_result", None))
+                decided = event.get_extra(INJECT_EXTRA, UNSET)
+                if follow_up or decided is not UNSET:
+                    # 工具续请求沿用本回合第一次的决定，不重复计数。
+                    inject = bool(decided)
+                else:
+                    state = self.rounds.setdefault(umo, {"n": 0, "last": 0.0})
+                    state["n"] = int(state.get("n") or 0) + 1
+                    interval = max(1, _int(self.config.get("remind_rounds"), 3))
+                    gap = max(0, _int(self.config.get("remind_min_minutes"), 15)) * 60
+                    inject = (
+                        state["n"] >= interval
+                        and now - _float(state.get("last"), 0.0) >= gap
+                    )
+                    event.set_extra(INJECT_EXTRA, inject)
+                    if inject:
+                        state["n"] = 0
+                        state["last"] = now
+                if inject:
+                    template = str(
+                        self.config.get("remind_prompt") or DEFAULT_REMIND_PROMPT
+                    )
+                    limit = _int(self.config.get("max_prompt_items"), 2)
+                    block = ledger.prompt_block(self.data, now, template, limit)
+                    if block:
+                        parts.append(block)
+
+        if hint and rows and not event.get_extra(HINT_EXTRA, False):
+            event.set_extra(HINT_EXTRA, True)
+            parts.append(REIMBURSE_HINT)
+
+        if parts:
+            req.system_prompt = (req.system_prompt or "") + "\n\n" + "\n\n".join(parts)
 
     # ------------------------------------------------------------------
     # 命令
@@ -660,11 +703,11 @@ class WishLedger(Star):
     ) -> str:
         """把你自己的小开销或小心愿记进小账本。
 
-        只有当你真的花了钱、真的想要某样东西，或者宝宝让你记一笔时才调用；
-        不要为了测试或闲聊硬找项目。
+        你自己花小钱等报销 → expense；你自己说想吃什么/想要什么，或宝宝这么问你
+        → 回答完立刻记成 wish。别为了凑数硬记。
 
         Args:
-            kind (string): expense = 你已经花掉、等宝宝报销的钱；wish = 你想要宝宝给你买的东西
+            kind (string): expense = 已经花掉、等宝宝报销的钱；wish = 想让他买给你的东西
             title (string): 项目名称，例如“一杯杨枝甘露”“小熊挂件”
             amount (number): 金额（元），不知道就填 0
             note (string): 备注，可选
@@ -688,21 +731,17 @@ class WishLedger(Star):
 
     @filter.llm_tool(name="wish_ledger_settle")
     async def tool_settle(self, event: AstrMessageEvent, target: str = "") -> str:
-        """结清小账本里的账：宝宝给钱、报销，或者真的把东西买给你了。
+        """宝宝给钱、报销，或者真把东西买给你了，就结清对应的账。
 
-        只有宝宝明确表示已经给钱/报销/买下时才调用；他说“下次”“等我发工资”
-        这种还没兑现的话，不要结账。不要因为想让他开心就自己销账。
+        他明确说已经兑现就立刻调用，别反过来问他；说“都/一起”传“全部”，
+        只提一样就传名字或编号，只剩一笔可以留空。“下次/回头/等我发工资”
+        还没兑现就别结，也不要自己销账讨好他。
 
         Args:
-            target (string): 编号（如 3 或 #3）、项目关键词，或 all/全部；不确定是哪一笔就先留空
+            target (string): 编号（3 或 #3）、项目关键词、all/全部；只剩一笔可留空
         """
         await self._touch(event)
         async with self.lock:
-            if not str(target or "").strip():
-                rows = ledger.pending_sorted(self.data)
-                if not rows:
-                    return "小账本现在是空的，没有要结的账。"
-                return f"要结哪一笔？{ledger.brief_list(rows)}。先问清楚，别自己销账。"
             chosen, error = ledger.settle(self.data, target, time.time())
             if chosen:
                 await self._save()

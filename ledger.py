@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
 from datetime import datetime
@@ -23,6 +24,38 @@ STATUS_SETTLED = "settled"
 STATUS_CANCELLED = "cancelled"
 
 WEEKDAYS = "一二三四五六日"
+
+# 本地随机生成的小开销，不调用模型，省 token。
+DAILY_POOL = (
+    ("一杯杨枝甘露", 14, 22),
+    ("一杯芋泥波波奶茶", 12, 20),
+    ("一杯生椰拿铁", 15, 26),
+    ("一份草莓蛋糕", 18, 32),
+    ("一份芒果千层", 20, 35),
+    ("便利店关东煮", 8, 18),
+    ("两根烤肠", 5, 10),
+    ("一份章鱼小丸子", 10, 18),
+    ("一套煎饼果子", 6, 12),
+    ("一碗麻辣烫", 16, 30),
+    ("一份螺蛳粉", 14, 22),
+    ("一盒车厘子", 25, 45),
+    ("一袋砂糖橘", 10, 20),
+    ("豆浆加两个包子", 6, 12),
+    ("打印课设资料", 3, 12),
+    ("坐地铁去学校", 4, 8),
+    ("打车回宿舍", 18, 35),
+    ("一个草莓发绳", 8, 20),
+    ("一支润唇膏", 15, 35),
+    ("一包洗脸巾", 10, 22),
+    ("一瓶洗衣液", 15, 30),
+    ("一张电影票", 30, 50),
+    ("一份炸鸡外卖", 25, 45),
+    ("一杯柠檬茶", 8, 15),
+    ("一份烤冷面", 8, 15),
+    ("一小盒蓝莓", 12, 25),
+    ("一支中性笔和本子", 6, 15),
+    ("一杯热可可", 12, 22),
+)
 
 
 def empty_data() -> dict:
@@ -190,7 +223,10 @@ def settle(data, target, now=None):
     raw = str(target or "").strip()
     lowered = raw.casefold().lstrip("#").strip()
     if not raw:
-        return [], f"要结哪一笔？{brief_list(rows)}。用编号、项目名，或者说“全部”。"
+        if len(rows) == 1:
+            chosen = rows
+        else:
+            return [], f"要结哪一笔？{brief_list(rows)}。用编号、项目名，或者说“全部”。"
 
     if lowered in ("all", "全部", "所有", "都", "全"):
         chosen = rows
@@ -360,6 +396,14 @@ def daily_instruction(template, now=None) -> str:
         weekday=WEEKDAYS[now.weekday()],
         time=now.strftime("%H:%M"),
     )
+
+
+def invent_daily_local(rng=None) -> dict:
+    """本地随机生成一笔小开销，不调用模型。"""
+    rng = rng or random
+    title, low, high = rng.choice(DAILY_POOL)
+    amount = round(rng.uniform(low, high) * 2) / 2
+    return {"title": title, "amount": round(max(low, min(high, amount)), 2), "note": ""}
 
 
 def parse_daily(text) -> dict | None:

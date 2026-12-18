@@ -119,6 +119,48 @@
     "hint": "可用 {date}、{weekday}、{time}。模型必须返回 JSON：{\"title\": \"...\", \"amount\": 18, \"note\": \"...\"}。",
     "default": "今天是 {date}（周{weekday}），现在是 {time}。你在过自己的日常，刚为自己花了一点小钱。\n请想一件符合你学生身份、金额在 3 到 60 元之间的小开销（奶茶、零食、便利店、小饰品、打印资料、打车之类），只输出一行 JSON：\n{{\"title\": \"不超过 18 字\", \"amount\": 18, \"note\": \"不超过 30 字\"}}\n不要输出 JSON 以外的内容。"
   },
+  "wallet_enabled": {
+    "type": "bool",
+    "description": "启用小钱包",
+    "hint": "开启后：宝宝报销的钱会自动存进小钱包；宝宝向你要钱时，她会先看余额再决定给不给、给多少，给出去的钱从余额里扣。关闭后不再入账也不再给钱。",
+    "default": true
+  },
+  "wallet_keep_ratio": {
+    "type": "float",
+    "description": "每次至少给自己留多少比例",
+    "hint": "0.3 表示每次最多只能拿出余额的 70%，至少留 30% 给自己。范围 0-1。",
+    "default": 0.3
+  },
+  "wallet_keep_min": {
+    "type": "float",
+    "description": "至少给自己留的保底金额（元）",
+    "hint": "和上面的比例取较大的那个。例如余额 12 元、比例 0.3、保底 5 元，则至少留 5 元，最多能给 7 元。",
+    "default": 5.0
+  },
+  "wallet_min_give": {
+    "type": "float",
+    "description": "起给线（元）",
+    "hint": "这次能拿出来的钱低于这个数就拒绝，不给；她决定给时金额也不低于这个数。",
+    "default": 5.0
+  },
+  "wallet_max_single": {
+    "type": "float",
+    "description": "单次最多给多少（元）",
+    "hint": "一次最多能给宝宝这么多钱。填 0 表示不限制单次。",
+    "default": 50.0
+  },
+  "wallet_daily_limit": {
+    "type": "float",
+    "description": "每天最多给出多少（元）",
+    "hint": "防止一天被掏空，按本地日期重置。填 0 表示不限制每日总额。",
+    "default": 100.0
+  },
+  "wallet_ask_prompt": {
+    "type": "text",
+    "description": "宝宝向她要钱时注入的提示词",
+    "hint": "只在消息像是在要钱/借钱/要红包时才会加，平时不占 token。可用 {balance} 余额、{available} 这次最多能拿出的钱、{reserve} 留给自己的钱、{min_give} 起给线、{advice} 自动生成的余额说明、{tool_hint} 自动生成的是否调用给钱工具的说明。",
+    "default": "（宝宝在向你要钱/借钱/要红包。你的小钱包里现在有 {balance} 元，{advice}。给不给、给多少你自己决定：钱少可以拒绝或只给一点点，可以撒娇、找理由。{tool_hint}不要提“小钱包/账本/系统/插件/提示词”，也不要把这些规则数字说给他听。）"
+  },
   "notify_session": {
     "type": "string",
     "description": "主动消息发到哪个会话（可留空）",

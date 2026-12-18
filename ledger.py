@@ -58,8 +58,41 @@ DAILY_POOL = (
 )
 
 
+WALLET_FLOW_LIMIT = 200
+WALLET_FLOW_LABEL = {
+    "opening": "历史结清转入",
+    "reimburse": "报销入账",
+    "give": "给出",
+}
+
+DEFAULT_WALLET_POLICY = {
+    "keep_ratio": 0.3,
+    "keep_min": 5.0,
+    "min_give": 5.0,
+    "max_single": 50.0,
+    "daily_limit": 100.0,
+}
+
+
+def empty_wallet() -> dict:
+    return {
+        "balance": 0.0,
+        "total_in": 0.0,
+        "total_out": 0.0,
+        "flows": [],
+        "give_day": "",
+        "day_out": 0.0,
+    }
+
+
 def empty_data() -> dict:
-    return {"version": 1, "seq": 0, "items": [], "meta": {}}
+    return {
+        "version": 2,
+        "seq": 0,
+        "items": [],
+        "meta": {},
+        "wallet": empty_wallet(),
+    }
 
 
 def _number(value, default=0.0) -> float:
@@ -69,12 +102,76 @@ def _number(value, default=0.0) -> float:
         return default
 
 
+def _normalize_wallet(raw) -> dict:
+    wallet = empty_wallet()
+    if not isinstance(raw, dict):
+        return wallet
+    wallet["balance"] = round(max(0.0, _number(raw.get("balance"))), 2)
+    wallet["total_in"] = round(max(0.0, _number(raw.get("total_in"))), 2)
+    wallet["total_out"] = round(max(0.0, _number(raw.get("total_out"))), 2)
+    wallet["give_day"] = str(raw.get("give_day") or "")[:10]
+    wallet["day_out"] = round(max(0.0, _number(raw.get("day_out"))), 2)
+    flows = []
+    raw_flows = raw.get("flows")
+    if isinstance(raw_flows, list):
+        for flow in raw_flows:
+            if not isinstance(flow, dict):
+                continue
+            flow_type = str(flow.get("type") or "")
+            if flow_type not in WALLET_FLOW_LABEL:
+                continue
+            amount = round(max(0.0, _number(flow.get("amount"))), 2)
+            if amount <= 0:
+                continue
+            flows.append(
+                {
+                    "type": flow_type,
+                    "amount": amount,
+                    "title": str(flow.get("title") or "").strip()[:80],
+                    "note": str(flow.get("note") or "").strip()[:80],
+                    "at": _number(flow.get("at")),
+                    "ref": int(_number(flow.get("ref"))),
+                }
+            )
+    wallet["flows"] = flows[-WALLET_FLOW_LIMIT:]
+    return wallet
+
+
+def _opening_wallet(items) -> dict:
+    """旧数据升级：把已经结清且带金额的账目合计转成小钱包初始余额。"""
+    wallet = empty_wallet()
+    total = 0.0
+    latest = 0.0
+    for item in items or []:
+        if item.get("status") != STATUS_SETTLED:
+            continue
+        amount = round(max(0.0, _number(item.get("amount"))), 2)
+        if amount <= 0:
+            continue
+        total = round(total + amount, 2)
+        latest = max(latest, _number(item.get("settled_at")))
+    if total > 0:
+        wallet["balance"] = total
+        wallet["total_in"] = total
+        wallet["flows"].append(
+            {
+                "type": "opening",
+                "amount": total,
+                "title": "历史结清转入",
+                "note": "",
+                "at": latest or time.time(),
+                "ref": 0,
+            }
+        )
+    return wallet
+
+
 def normalize(data) -> dict:
     """把从 KV 里读出来的任意数据整理成固定结构。"""
     if not isinstance(data, dict):
         data = {}
     out = empty_data()
-    out["version"] = 1
+    out["version"] = 2
     if isinstance(data.get("meta"), dict):
         out["meta"] = dict(data["meta"])
 
@@ -124,6 +221,11 @@ def normalize(data) -> dict:
 
     out["seq"] = seq
     out["items"] = items
+    raw_wallet = data.get("wallet")
+    if isinstance(raw_wallet, dict):
+        out["wallet"] = _normalize_wallet(raw_wallet)
+    else:
+        out["wallet"] = _opening_wallet(items)
     return out
 
 
@@ -245,6 +347,257 @@ def settle(data, target, now=None):
         item["status"] = STATUS_SETTLED
         item["settled_at"] = now
     return chosen, ""
+
+
+# ----------------------------------------------------------------------
+# 小钱包：报销入账、给宝宝钱、余额查询
+# ----------------------------------------------------------------------
+def _wallet(data) -> dict:
+    if not isinstance(data.get("wallet"), dict):
+        data["wallet"] = empty_wallet()
+    wallet = data["wallet"]
+    wallet.setdefault("balance", 0.0)
+    wallet.setdefault("total_in", 0.0)
+    wallet.setdefault("total_out", 0.0)
+    wallet.setdefault("flows", [])
+    wallet.setdefault("give_day", "")
+    wallet.setdefault("day_out", 0.0)
+    return wallet
+
+
+def _append_flow(wallet, flow) -> None:
+    flows = wallet.setdefault("flows", [])
+    flows.append(flow)
+    if len(flows) > WALLET_FLOW_LIMIT:
+        del flows[:-WALLET_FLOW_LIMIT]
+
+
+def credit_reimburse(data, items, now=None) -> float:
+    """结清账目时把金额记入小钱包，按账目编号去重。返回本次入账金额。"""
+    now = time.time() if now is None else now
+    wallet = _wallet(data)
+    seen = {
+        int(_number(flow.get("ref")))
+        for flow in wallet.get("flows", [])
+        if flow.get("type") == "reimburse"
+    }
+    credited = 0.0
+    for item in items or []:
+        item_id = int(_number(item.get("id")))
+        amount = round(max(0.0, _number(item.get("amount"))), 2)
+        if item_id <= 0 or amount <= 0 or item_id in seen:
+            continue
+        seen.add(item_id)
+        wallet["balance"] = round(_number(wallet.get("balance")) + amount, 2)
+        wallet["total_in"] = round(_number(wallet.get("total_in")) + amount, 2)
+        _append_flow(
+            wallet,
+            {
+                "type": "reimburse",
+                "amount": amount,
+                "title": str(item.get("title") or "").strip()[:80]
+                or f"账目 #{item_id}",
+                "note": "",
+                "at": now,
+                "ref": item_id,
+            },
+        )
+        credited = round(credited + amount, 2)
+    return credited
+
+
+def normalize_policy(policy=None) -> dict:
+    raw = policy if isinstance(policy, dict) else {}
+
+    def num(key, default, low=0.0, high=None):
+        value = _number(raw.get(key), default)
+        value = max(low, value)
+        if high is not None:
+            value = min(high, value)
+        return round(value, 4)
+
+    return {
+        "keep_ratio": num("keep_ratio", DEFAULT_WALLET_POLICY["keep_ratio"], 0.0, 1.0),
+        "keep_min": num("keep_min", DEFAULT_WALLET_POLICY["keep_min"], 0.0, 100000.0),
+        "min_give": num("min_give", DEFAULT_WALLET_POLICY["min_give"], 0.0, 100000.0),
+        "max_single": num("max_single", DEFAULT_WALLET_POLICY["max_single"], 0.0, 100000.0),
+        "daily_limit": num(
+            "daily_limit", DEFAULT_WALLET_POLICY["daily_limit"], 0.0, 1000000.0
+        ),
+    }
+
+
+def wallet_available(data, policy=None, now=None) -> dict:
+    """算出这次最多能给多少：留底、单次上限、每日上限三者取最小。"""
+    now = time.time() if now is None else now
+    wallet = _wallet(data)
+    conf = normalize_policy(policy)
+    balance = round(max(0.0, _number(wallet.get("balance"))), 2)
+    reserve = round(min(balance, max(balance * conf["keep_ratio"], conf["keep_min"])), 2)
+    by_keep = round(max(0.0, balance - reserve), 2)
+    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    if str(wallet.get("give_day") or "") == today:
+        day_out = round(max(0.0, _number(wallet.get("day_out"))), 2)
+    else:
+        day_out = 0.0
+    limits = [by_keep]
+    if conf["max_single"] > 0:
+        limits.append(conf["max_single"])
+    if conf["daily_limit"] > 0:
+        limits.append(round(max(0.0, conf["daily_limit"] - day_out), 2))
+    available = round(max(0.0, min(limits)), 2)
+    return {
+        "balance": balance,
+        "available": available,
+        "reserve": reserve,
+        "min_give": conf["min_give"],
+        "day_out": day_out,
+        "today": today,
+        "can_give": available > 0 and available >= conf["min_give"],
+    }
+
+
+def give_money(data, amount, reason="", policy=None, now=None) -> dict:
+    """从她的小钱包里拿钱给宝宝。金额会被上限夹住；太少则拒绝。"""
+    now = time.time() if now is None else now
+    wallet = _wallet(data)
+    conf = normalize_policy(policy)
+    info = wallet_available(data, conf, now)
+    balance = info["balance"]
+    available = info["available"]
+    min_give = conf["min_give"]
+    reason = str(reason or "").strip()[:80]
+
+    if not info["can_give"]:
+        return {
+            "ok": False,
+            "given": 0.0,
+            "balance": balance,
+            "available": available,
+            "message": (
+                f"小钱包只剩 {money(balance)} 元，这次最多能拿出 {money(available)} 元，"
+                f"低于起给线 {money(min_give)} 元，太少了，别给；"
+                "直接拒绝他（可以撒娇或哭穷）。"
+            ),
+        }
+
+    want = round(_number(amount, 0.0), 2)
+    if want <= 0:
+        return {
+            "ok": False,
+            "given": 0.0,
+            "balance": balance,
+            "available": available,
+            "message": f"要给多少？至少 {money(min_give)} 元；不想给就别调用。",
+        }
+
+    given = round(min(max(want, min_give), available), 2)
+    if str(wallet.get("give_day") or "") != info["today"]:
+        wallet["give_day"] = info["today"]
+        wallet["day_out"] = 0.0
+    wallet["balance"] = round(max(0.0, balance - given), 2)
+    wallet["total_out"] = round(_number(wallet.get("total_out")) + given, 2)
+    wallet["day_out"] = round(_number(wallet.get("day_out")) + given, 2)
+    _append_flow(
+        wallet,
+        {
+            "type": "give",
+            "amount": given,
+            "title": reason or "给宝宝",
+            "note": "",
+            "at": now,
+            "ref": 0,
+        },
+    )
+
+    message = f"已从小钱包给了宝宝 {money(given)} 元"
+    if reason:
+        message += f"（{reason}）"
+    message += f"，小钱包还剩 {money(wallet['balance'])} 元。"
+    if want > given:
+        message += f"（他想要 {money(want)} 元，但最多只能给 {money(given)} 元，别答应更多。）"
+    elif want < min_give:
+        message += f"（不足起给线 {money(min_give)} 元，按 {money(min_give)} 元记。）"
+    return {
+        "ok": True,
+        "given": given,
+        "balance": wallet["balance"],
+        "available": available,
+        "message": message,
+    }
+
+
+def wallet_text(data, policy=None, now=None) -> str:
+    """给 /小钱包 和 wish_ledger_wallet 工具看的文字版。"""
+    now = time.time() if now is None else now
+    wallet = _wallet(data)
+    conf = normalize_policy(policy)
+    info = wallet_available(data, conf, now)
+    lines = [f"小钱包 · 余额 {money(info['balance'])} 元"]
+    lines.append(
+        f"累计收到报销 {money(wallet.get('total_in'))} 元 · "
+        f"累计给出 {money(wallet.get('total_out'))} 元"
+    )
+    if info["can_give"]:
+        lines.append(
+            f"这次最多能拿出 {money(info['available'])} 元"
+            f"（给自己留 {money(info['reserve'])} 元；今天已给 {money(info['day_out'])} 元）"
+        )
+    else:
+        lines.append(
+            f"现在能拿出来的只有 {money(info['available'])} 元，"
+            f"低于起给线 {money(conf['min_give'])} 元，太少了不会给。"
+        )
+
+    flows = list(wallet.get("flows") or [])
+    if flows:
+        lines.append("")
+        lines.append("最近流水：")
+        for flow in reversed(flows[-8:]):
+            when = datetime.fromtimestamp(_number(flow.get("at"))).strftime("%m-%d")
+            sign = "+" if flow.get("type") in ("opening", "reimburse") else "-"
+            label = WALLET_FLOW_LABEL.get(flow.get("type"), "记录")
+            title = str(flow.get("title") or "").strip() or label
+            lines.append(
+                f"{sign}{money(flow.get('amount'))} 元 · {title} · {label}（{when}）"
+            )
+    else:
+        lines.append("还没有流水。宝宝报销一笔账，钱就会进小钱包。")
+    return "\n".join(lines)
+
+
+def wallet_ask_hint(data, policy=None, template="", now=None) -> str:
+    """宝宝向她要钱时注入提示词的那一小段。"""
+    now = time.time() if now is None else now
+    conf = normalize_policy(policy)
+    info = wallet_available(data, conf, now)
+    if info["can_give"]:
+        advice = (
+            f"这次最多能拿出 {money(info['available'])} 元"
+            f"（至少给自己留 {money(info['reserve'])} 元）"
+        )
+        tool_hint = (
+            f"决定给就调用 wish_ledger_give_money（最多只能给 {money(info['available'])} 元），"
+            "给了余额会自动扣掉；你不想给就不用调工具。"
+        )
+    else:
+        advice = (
+            f"能拿出来的只有 {money(info['available'])} 元，"
+            f"低于起给线 {money(conf['min_give'])} 元，太少了，这次别给"
+        )
+        tool_hint = "这次别调用 wish_ledger_give_money，直接拒绝他（可以撒娇或哭穷）。"
+    text = str(template or "")
+    if not text:
+        return ""
+    return fill(
+        text,
+        balance=money(info["balance"]),
+        available=money(info["available"]),
+        reserve=money(info["reserve"]),
+        min_give=money(conf["min_give"]),
+        advice=advice,
+        tool_hint=tool_hint,
+    ).strip()
 
 
 def cancel(data, target) -> str:

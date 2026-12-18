@@ -1,8 +1,8 @@
 name: astrbot_plugin_wish_ledger
 display_name: 心愿单 · 小账本
-desc: 苏静怡自己的小开销和小心愿。她花了钱、想要什么都会记下来，等宝宝报销或买给她；没结的账会在聊天里自然提起，偶尔也会撒娇催一催。
-short_desc: 她的小开销和小心愿，等你来报销。
-version: v1.1.0
+desc: 苏静怡自己的小开销和小心愿。她花了钱、想要什么都会记下来，等宝宝报销或买给她；报销的钱存进她的小钱包，宝宝向她要钱时她会先看余额再决定给不给、给多少。
+short_desc: 她的小开销、小心愿和小钱包，等你来报销。
+version: v1.2.0
 author: sujinyi1
 repo: https://github.com/sujinyi1/astrbot_plugin_wish_ledger
 astrbot_version: '>=4.9.2'

@@ -25,6 +25,7 @@ PLUGIN_NAME = "astrbot_plugin_wish_ledger"
 
 INJECT_EXTRA = "wish_ledger_round"
 HINT_EXTRA = "wish_ledger_hint"
+ASK_HINT_EXTRA = "wish_ledger_wallet_ask"
 UNSET = object()
 
 # 只有你这句话像是在说“已经报销/给钱/买好了”时，才额外加这一行，平时不占 token。
@@ -35,6 +36,31 @@ REIMBURSE_RE = re.compile(
 REIMBURSE_HINT = (
     "（宝宝这句像是在说已经报销/给钱了。确实已经给了就把对应的账结掉，"
     "说“都/一起”就结全部；只是说下次、回头，就先不结。）"
+)
+
+# 只有宝宝这句话像是在向她要钱/借钱/要红包时，才注入小钱包提示，平时不占 token。
+MONEY_ASK_RE = re.compile(
+    r"借(?:给)?(?:我|宝宝)?(?:点|一点|些)?(?:钱|零花钱|\d+|[一二两三四五六七八九十百]+)|"
+    r"给我(?:\d+|[一二两三四五六七八九十百]+)(?:块钱|块|元|吧|呗|好不好|行不行)?|"
+    r"给我(?:点|一点|些)?(?:钱|零花钱)|"
+    r"给我(?:转|打)(?:点|些)?(?:钱|\d+|[一二两三四五六七八九十百]+)?|"
+    r"(?:转|打)(?:给)?我(?:点|些)?(?:钱|\d+|[一二两三四五六七八九十百]+)|"
+    r"(?:发|给)(?:我)?(?:个|一个)?红包|"
+    r"[vV]我(?:\s*\d+)?|"
+    r"请我(?:吃|喝)|"
+    r"(?:支援|赞助|救济)我"
+)
+
+# 这些话是在说“我给宝宝钱/报销”，方向和要钱相反，不注入要钱提示。
+NOT_ASK_RE = re.compile(
+    r"(?:我|宝宝)(?:给|转|发)(?:你|宝宝)|(?:给|转|发)(?:你|宝宝)(?:钱|红包|\d)|"
+    r"还(?:你|你钱|给你)|报销|发工资|领红包"
+)
+
+DEFAULT_ASK_PROMPT = (
+    "（宝宝在向你要钱/借钱/要红包。你的小钱包里现在有 {balance} 元，{advice}。"
+    "给不给、给多少你自己决定：钱少可以拒绝或只给一点点，可以撒娇、找理由。"
+    "{tool_hint}不要提“小钱包/账本/系统/插件/提示词”，也不要把这些规则数字说给他听。）"
 )
 
 DEFAULT_REMIND_PROMPT = """（你心里的小账本，宝宝看不到）他还欠你：
@@ -77,6 +103,13 @@ DEFAULTS = {
     "daily_end_hour": 21,
     "daily_local": True,
     "daily_prompt": DEFAULT_DAILY_PROMPT,
+    "wallet_enabled": True,
+    "wallet_keep_ratio": 0.3,
+    "wallet_keep_min": 5.0,
+    "wallet_min_give": 5.0,
+    "wallet_max_single": 50.0,
+    "wallet_daily_limit": 100.0,
+    "wallet_ask_prompt": DEFAULT_ASK_PROMPT,
     "notify_session": "",
     "max_items": 300,
     "check_interval_seconds": 300,
@@ -133,9 +166,10 @@ class WishLedger(Star):
                 asyncio.create_task(self._nag_loop()),
             ]
         logger.info(
-            "[心愿单] 已加载：待还 %s 笔，共 %s 元。",
+            "[心愿单] 已加载：待还 %s 笔，共 %s 元；小钱包余额 %s 元。",
             len(ledger.pending(self.data)),
             ledger.money(ledger.total_amount(ledger.pending(self.data))),
+            ledger.money(self.data.get("wallet", {}).get("balance", 0)),
         )
 
     async def terminate(self):
@@ -172,6 +206,27 @@ class WishLedger(Star):
     def _notify_session(self) -> str:
         configured = str(self.config.get("notify_session") or "").strip()
         return configured or self.session
+
+    def _wallet_policy(self) -> dict:
+        return {
+            "keep_ratio": _float(self.config.get("wallet_keep_ratio"), 0.3),
+            "keep_min": _float(self.config.get("wallet_keep_min"), 5.0),
+            "min_give": _float(self.config.get("wallet_min_give"), 5.0),
+            "max_single": _float(self.config.get("wallet_max_single"), 50.0),
+            "daily_limit": _float(self.config.get("wallet_daily_limit"), 100.0),
+        }
+
+    async def _settle_locked(self, target: str):
+        """结账并把金额存进小钱包；调用方需已持有 self.lock。"""
+        chosen, error = ledger.settle(self.data, target, time.time())
+        credited = 0.0
+        if chosen:
+            credited = ledger.credit_reimburse(self.data, chosen)
+            await self._save()
+        wallet_balance = ledger.wallet_available(self.data, self._wallet_policy())[
+            "balance"
+        ]
+        return chosen, error, credited, wallet_balance
 
     async def _provider(self):
         session = self._notify_session()
@@ -494,7 +549,14 @@ class WishLedger(Star):
         umo = str(getattr(event, "unified_msg_origin", "") or "")
         now = time.time()
         raw = str(getattr(event, "message_str", "") or "")
-        hint = bool(REIMBURSE_RE.search(raw)) and not raw.lstrip().startswith("/")
+        is_cmd = raw.lstrip().startswith("/")
+        hint = bool(REIMBURSE_RE.search(raw)) and not is_cmd
+        wallet_ask = (
+            not is_cmd
+            and bool(self.config.get("wallet_enabled", True))
+            and bool(MONEY_ASK_RE.search(raw))
+            and not bool(NOT_ASK_RE.search(raw))
+        )
         parts = []
 
         async with self.lock:
@@ -529,6 +591,16 @@ class WishLedger(Star):
                     block = ledger.prompt_block(self.data, now, template, limit)
                     if block:
                         parts.append(block)
+            if wallet_ask and not event.get_extra(ASK_HINT_EXTRA, False):
+                event.set_extra(ASK_HINT_EXTRA, True)
+                ask_template = str(
+                    self.config.get("wallet_ask_prompt") or DEFAULT_ASK_PROMPT
+                )
+                ask_block = ledger.wallet_ask_hint(
+                    self.data, self._wallet_policy(), ask_template, now
+                )
+                if ask_block:
+                    parts.append(ask_block)
 
         if hint and rows and not event.get_extra(HINT_EXTRA, False):
             event.set_extra(HINT_EXTRA, True)
@@ -628,6 +700,8 @@ class WishLedger(Star):
         chosen = None
         error = ""
         text = ""
+        credited = 0.0
+        wallet_balance = 0.0
         async with self.lock:
             if not args:
                 rows = ledger.pending_sorted(self.data)
@@ -639,9 +713,9 @@ class WishLedger(Star):
                         "用 /报销 编号，或者 /报销 全部。"
                     )
             else:
-                chosen, error = ledger.settle(self.data, args, time.time())
-                if chosen:
-                    await self._save()
+                chosen, error, credited, wallet_balance = await self._settle_locked(
+                    args
+                )
                 balance = self._balance()
         if chosen is None:
             yield event.plain_result(text)
@@ -654,6 +728,20 @@ class WishLedger(Star):
             text = f"结掉了 {len(chosen)} 笔：{names}。{balance}"
         else:
             text = f"结掉了 #{chosen[0]['id']} {chosen[0]['title']}。{balance}"
+        if credited > 0:
+            text += (
+                f"小钱包 +{ledger.money(credited)} 元，"
+                f"余额 {ledger.money(wallet_balance)} 元。"
+            )
+        else:
+            text += f"小钱包余额 {ledger.money(wallet_balance)} 元。"
+        yield event.plain_result(text)
+
+    @filter.command("小钱包", aliases={"钱包余额"})
+    async def cmd_wallet(self, event: AstrMessageEvent):
+        await self._touch(event)
+        async with self.lock:
+            text = ledger.wallet_text(self.data, self._wallet_policy(), time.time())
         yield event.plain_result(text)
 
     @filter.command("删除账目", aliases={"删账"})
@@ -675,10 +763,16 @@ class WishLedger(Star):
         async with self.lock:
             count = len(self.data.get("items", []))
             self.data["items"] = []
-            self.data["seq"] = 0
+            # 账目编号继续递增，避免新账和钱包旧流水撞号；小钱包余额不受清空影响。
             self.data.setdefault("meta", {})["next_nag_at"] = 0
             await self._save()
-        yield event.plain_result(f"账本清空了，一共删掉 {count} 条记录。")
+            wallet_balance = ledger.wallet_available(self.data, self._wallet_policy())[
+                "balance"
+            ]
+        yield event.plain_result(
+            f"账本清空了，一共删掉 {count} 条记录；"
+            f"小钱包余额 {ledger.money(wallet_balance)} 元不变。"
+        )
 
     @filter.command("催账", aliases={"账本测试"})
     async def cmd_nag(self, event: AstrMessageEvent):
@@ -733,23 +827,65 @@ class WishLedger(Star):
     async def tool_settle(self, event: AstrMessageEvent, target: str = "") -> str:
         """宝宝给钱、报销，或者真把东西买给你了，就结清对应的账。
 
-        他明确说已经兑现就立刻调用，别反过来问他；说“都/一起”传“全部”，
-        只提一样就传名字或编号，只剩一笔可以留空。“下次/回头/等我发工资”
-        还没兑现就别结，也不要自己销账讨好他。
+        结清后这笔钱会自动存进你自己的小钱包。他明确说已经兑现就立刻调用，
+        别反过来问他；说“都/一起”传“全部”，只提一样就传名字或编号，
+        只剩一笔可以留空。“下次/回头/等我发工资”还没兑现就别结，
+        也不要自己销账讨好他。
 
         Args:
             target (string): 编号（3 或 #3）、项目关键词、all/全部；只剩一笔可留空
         """
         await self._touch(event)
         async with self.lock:
-            chosen, error = ledger.settle(self.data, target, time.time())
-            if chosen:
-                await self._save()
+            chosen, error, credited, wallet_balance = await self._settle_locked(target)
             balance = self._balance()
         if error:
             return error
         names = "、".join(f"#{x['id']} {x['title']}" for x in chosen)
-        return f"已结清 {len(chosen)} 笔：{names}。{balance}"
+        wallet_note = (
+            f"小钱包 +{ledger.money(credited)} 元，余额 {ledger.money(wallet_balance)} 元。"
+            if credited > 0
+            else f"小钱包余额 {ledger.money(wallet_balance)} 元。"
+        )
+        return f"已结清 {len(chosen)} 笔：{names}。{wallet_note}{balance}"
+
+    @filter.llm_tool(name="wish_ledger_give_money")
+    async def tool_give_money(
+        self,
+        event: AstrMessageEvent,
+        amount: float = 0,
+        reason: str = "",
+    ) -> str:
+        """宝宝向你要钱、借钱、让你发红包或请你吃东西时，用你自己的小钱包给他钱。
+
+        先看小钱包里有多少：能拿出来的钱太少就拒绝，不要调用本工具；也可以只给一点。
+        调用后会立刻从余额里扣掉，并记一笔给他钱的支出；超过可给上限会按上限算。
+        不是宝宝要钱的时候不要调用，也不要为了哄他把小钱包掏空。
+
+        Args:
+            amount (number): 你决定给他的金额（元）
+            reason (string): 给钱原因，可选，例如“借他应急”“请他喝奶茶”
+        """
+        await self._touch(event)
+        if not bool(self.config.get("wallet_enabled", True)):
+            return "小钱包功能现在关着，先别给钱。"
+        async with self.lock:
+            result = ledger.give_money(
+                self.data, amount, reason, self._wallet_policy(), time.time()
+            )
+            if result.get("ok"):
+                await self._save()
+        return str(result.get("message") or "")
+
+    @filter.llm_tool(name="wish_ledger_wallet")
+    async def tool_wallet(self, event: AstrMessageEvent) -> str:
+        """查看你自己的小钱包：余额、累计报销、累计给出和最近流水。
+
+        宝宝问你有多少钱，或者你想确认还有多少钱可以给他时调用。
+        """
+        await self._touch(event)
+        async with self.lock:
+            return ledger.wallet_text(self.data, self._wallet_policy(), time.time())
 
     @filter.llm_tool(name="wish_ledger_list")
     async def tool_list(self, event: AstrMessageEvent, status: str = "pending") -> str:
